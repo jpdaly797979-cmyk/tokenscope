@@ -307,3 +307,64 @@ def test_checkpoint_key_never_hashes_an_absolute_path(tmp_path):
     root, outside = tmp_path / 'c', tmp_path / 'elsewhere' / 'rollout-x.jsonl'
     assert codex._key(root / 'sessions' / 'a.jsonl', root) == hashlib.sha256(b'sessions/a.jsonl').hexdigest()
     assert codex._key(outside, root) == hashlib.sha256(b'rollout-x.jsonl').hexdigest()
+
+
+def test_bounded_ingest_newest_first_and_incremental_continuation(tmp_path):
+    cdir, home = tmp_path / 'c', tmp_path / 'h'
+    older = write(cdir, [meta(), ctx(), use(1, 'r-old')], name='old.jsonl')
+    newer = write(cdir, [meta(), ctx(), use(1, 'r-new')], name='new.jsonl')
+    os.utime(older, (T0 - 20, T0 - 20))
+    first = codex.ingest(cdir, home, max_files=1)
+    assert first['written'] == 1
+    assert first['scan_budget']['scanned_files'] == 1
+    assert first['scan_budget']['deferred_files'] == 1
+    assert first['scan_budget']['checkpoint_saved']
+    assert codex._key(newer, cdir) in json.loads(codex._checkpoint_path(home).read_text())
+    second = codex.ingest(cdir, home, max_files=1)
+    assert second['written'] == 1 and second['scan_budget']['deferred_files'] == 0
+    third = codex.ingest(cdir, home, max_files=1)
+    assert third['written'] == 0 and third['unchanged_files'] == 2
+    assert len(rows(home)) == 2
+
+
+def test_bounded_byte_budget_skips_large_file_without_opening(tmp_path, monkeypatch):
+    cdir, home = tmp_path / 'c', tmp_path / 'h'
+    small = write(cdir, [meta(), ctx(), use(1, 'small')], name='small.jsonl')
+    big = write(cdir, [meta(), ctx(), use(1, 'large'), 'x' * 10000], name='big.jsonl')
+    os.utime(big, (T0 + 20, T0 + 20))
+    real = codex._file_events
+    opened = []
+    def checked(path, skipped, stats):
+        opened.append(path)
+        return real(path, skipped, stats)
+    monkeypatch.setattr(codex, '_file_events', checked)
+    out = codex.ingest(cdir, home, max_bytes=small.stat().st_size)
+    assert out['written'] == 1 and opened == [small]
+    assert out['scan_budget']['selected_file_bytes'] == small.stat().st_size
+    assert out['scan_budget']['deferred_files'] == 1
+    assert out['scan_budget']['deferred_file_bytes'] == big.stat().st_size
+
+
+def test_bounded_mtime_filter_preserves_existing_checkpoint(tmp_path):
+    cdir, home = tmp_path / 'c', tmp_path / 'h'
+    older = write(cdir, [meta(), ctx(), use(1, 'older')], name='old.jsonl')
+    os.utime(older, (T0 - 5 * 86400, T0 - 5 * 86400))
+    assert codex.ingest(cdir, home)['written'] == 1
+    write(cdir, [meta(), ctx(), use(1, 'newer')], name='new.jsonl')
+    out = codex.ingest(cdir, home, modified_days=1)
+    assert out['written'] == 1 and out['scan_budget']['mtime_filtered_files'] == 1
+    assert codex._key(older, cdir) in json.loads(codex._checkpoint_path(home).read_text())
+
+
+def test_bounded_cli_dry_run_never_scans_plan_windows(tmp_path, capsys, monkeypatch):
+    cdir, home = tmp_path / 'c', tmp_path / 'h'
+    write(cdir, [meta(), ctx(), use(1, 'r')])
+    def forbidden(*args, **kwargs):
+        raise AssertionError('second scan not allowed with budget')
+    monkeypatch.setattr(codex, 'load_limits', forbidden)
+    assert main(['ingest', 'codex', '--codex-dir', str(cdir), '--home', str(home),
+                 '--max-files', '1', '--max-mib', '1', '--dry-run', '--json']) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out['limits'] is None and out['limits_deferred']
+    assert not out['scan_budget']['checkpoint_saved']
+    assert not codex._checkpoint_path(home).exists()

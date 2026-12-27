@@ -198,11 +198,17 @@ def _save_checkpoint(home, data):
         raise
 
 
-def ingest(codex_dir, home=None, since_days=None, dry_run=False, full=False, now=None):
+def ingest(codex_dir, home=None, since_days=None, dry_run=False, full=False, now=None, *,
+           max_files=None, max_bytes=None, modified_days=None):
     """Scan, map and (unless dry_run) record. Returns counts only. A file whose size and mtime match the checkpoint
     is skipped; the checkpoint is saved only after a successful write and never when ``since_days`` cut calls off."""
     now = now or time.time()
     since = now - since_days * 86400 if since_days else None
+    bounded = any(v is not None for v in (max_files, max_bytes, modified_days))
+    for v in (max_files, max_bytes, modified_days):
+        if v is not None and (type(v) not in (int, float) or not math.isfinite(v) or v <= 0):
+            raise ValueError('invalid scan budget')
+    modified_since = now - modified_days * 86400 if modified_days else None
     skipped, stats, found = Counter(), Counter(), {}
     try:
         files = session_files(codex_dir, skipped)
@@ -210,10 +216,27 @@ def ingest(codex_dir, home=None, since_days=None, dry_run=False, full=False, now
         raise ReadError(type(exc).__name__) from None
     old = {} if full else _load_checkpoint(home)
     old = {k: v for k, v in old.items() if type(v) is dict}  # an old/foreign checkpoint is just a full re-read
-    new = {}
+    # A partial scan must retain the old checkpoints for deferred files, including those
+    # outside the selected mtime window. Only mark a file after its complete read.
+    new = dict(old) if bounded else {}
+    entries = []
     for path in files:
         try:
             st = path.stat()
+        except OSError:
+            skipped['unreadable_file'] += 1
+            continue
+        if modified_since is not None and st.st_mtime < modified_since:
+            stats['mtime_filtered_files'] += 1
+            continue
+        entries.append((path, st))
+    if bounded:
+        # The metadata budget selects newest changed files deterministically; it does
+        # not imply complete history, nor cap bytes appended during a live file read.
+        entries.sort(key=lambda pair: (-pair[1].st_mtime_ns, _key(pair[0], codex_dir)))
+    for path, initial_stat in entries:
+        try:
+            st = path.stat() if bounded else initial_stat
         except OSError:
             skipped['unreadable_file'] += 1
             continue
@@ -225,6 +248,19 @@ def ingest(codex_dir, home=None, since_days=None, dry_run=False, full=False, now
         if str(path).endswith('.zst') and zstd is None:
             skipped['zst_unsupported'] += 1
             continue
+        if bounded and ((max_files is not None and stats['scanned_files'] >= max_files)
+                        or (max_bytes is not None and (stats['selected_file_bytes'] + st.st_size > max_bytes
+                                                        or str(path).endswith('.zst')))):
+            # A compressed file has an unknown expanded workload. Explicitly defer it
+            # under a byte budget rather than presenting compressed size as the read cost.
+            stats['deferred_files'] += 1
+            stats['deferred_file_bytes'] += st.st_size
+            if str(path).endswith('.zst') and max_bytes is not None:
+                stats['deferred_compressed_files'] += 1
+            continue
+        if bounded:
+            stats['scanned_files'] += 1
+            stats['selected_file_bytes'] += st.st_size
         bad = skipped['unreadable_file']
         for e in _file_events(path, skipped, stats):  # read errors inside a file are counted as unreadable_file
             # one call per response, even across forked/archived copies; an unusable one never takes a usable one's place
@@ -252,9 +288,17 @@ def ingest(codex_dir, home=None, since_days=None, dry_run=False, full=False, now
     if not dry_run and since is None:
         _save_checkpoint(home, new)
     skipped = {k: v for k, v in sorted(skipped.items()) if v}
+    budget = {'bounded': True, 'scanned_files': stats.pop('scanned_files', 0),
+              'selected_file_bytes': stats.pop('selected_file_bytes', 0),
+              'deferred_files': stats.pop('deferred_files', 0),
+              'deferred_file_bytes': stats.pop('deferred_file_bytes', 0),
+              'deferred_compressed_files': stats.pop('deferred_compressed_files', 0),
+              'mtime_filtered_files': stats.pop('mtime_filtered_files', 0),
+              'max_files': max_files, 'max_bytes': max_bytes, 'modified_days': modified_days,
+              'checkpoint_saved': not dry_run and since is None} if bounded else None
     return {'files': len(files), 'calls': calls, 'written': written,
             'duplicates': 0 if dry_run else calls - written - rejected, 'skipped': skipped, **dict(sorted(stats.items())),
-            'dry_run': dry_run}
+            'dry_run': dry_run, **({'scan_budget': budget} if budget is not None else {})}
 
 
 # --- plan windows (shown by ingest codex, never stored) ------------------------------------------------------------------
@@ -330,7 +374,11 @@ def run(args):
     """CLI handler for ``tokenscope ingest codex``."""
     root = default_dir(args.codex_dir)
     try:
-        out = ingest(root, args.home, args.since, args.dry_run, args.full)
+        max_mib = getattr(args, 'max_mib', None)
+        out = ingest(root, args.home, args.since, args.dry_run, args.full,
+                     max_files=getattr(args, 'max_files', None),
+                     max_bytes=max_mib * 1024 * 1024 if max_mib is not None else None,
+                     modified_days=getattr(args, 'modified_days', None))
     except ReadError as exc:  # fixed text only: never a path or content
         print(f'tokenscope ingest codex: could not read Codex files: {exc}', file=sys.stderr)
         return 2
@@ -341,10 +389,16 @@ def run(args):
         print('tokenscope ingest codex: invalid TOKENSCOPE_MAX_BYTES or TOKENSCOPE_RETENTION_SECONDS setting',
               file=sys.stderr)
         return 3
-    try:
-        out['limits'] = load_limits(root)
-    except (OSError, ValueError, OverflowError):
+    # The rate-limit reader is a second scan of session files; skip it entirely on
+    # bounded runs so the user's budget cannot be unexpectedly doubled or bypassed.
+    if 'scan_budget' in out:
         out['limits'] = None
+        out['limits_deferred'] = True
+    else:
+        try:
+            out['limits'] = load_limits(root)
+        except (OSError, ValueError, OverflowError):
+            out['limits'] = None
     if args.json:
         print(json.dumps(out, indent=2))
         return 0
@@ -353,6 +407,11 @@ def run(args):
                                                                   'usage_limit_turns') if out.get(k))
     print(f"files {out['files']}, calls {out['calls']}, written {out['written']}, duplicates {out['duplicates']}"
           f"{extra}, skipped: {skips}" + (' (dry run: nothing written)' if args.dry_run else ''))
+    if 'scan_budget' in out:
+        budget = out['scan_budget']
+        print(f"Bounded scan: {budget['scanned_files']} files, {budget['selected_file_bytes']:,} selected on-disk bytes; "
+              f"{budget['deferred_files']} deferred, {budget['mtime_filtered_files']} outside mtime window. "
+              "Plan-window lookup deferred; run again with the same limits to continue (no --since/--full).")
     if out['limits']:
         print(_limits_text(out['limits']))
     return 0

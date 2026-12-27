@@ -39,6 +39,16 @@ Subagent threads (`session_meta.source` is an object) are recorded as `main` und
 
 A file whose size and mtime match the checkpoint (`<home>/tokenscope/agents/codex/tokenscope/codex-checkpoint.json`) is skipped. A grown file is re-read; idempotent ids make that safe. The checkpoint is written after a successful record only, and not on `--dry-run` or `--since`.
 
+## Bounded scans (Rose development)
+
+For very large Codex installations, use a bounded incremental pass rather than reading the whole history:
+
+    tokenscope ingest codex --modified-days 7 --max-files 10 --max-mib 256 --dry-run --json
+
+Remove dry-run to record. The Rose-specific options select files by filesystem mtime, newest changed files first. The byte budget is the sum of selected on-disk sizes at scan time, not a hard read limit if a live file grows during ingestion. Compressed archives are deferred under a byte budget because compressed bytes do not bound decompression. Too-large files are deferred, while smaller eligible files can still be scanned. Reports explicitly give scanned/deferred file counts, selected bytes, and files outside the mtime window. No file names or content are added to the report.
+
+Repeat the same bounded command (without --dry-run, --since, or --full) to continue incrementally; previously ingested unchanged files are skipped and their checkpoints retained even if filtered out of the current window. --since filters individual events and does not save checkpoints; --modified-days filters file selection, not event timestamps. A bounded pass does not establish total usage. Plan-window lookup is deferred because it would otherwise perform a second unbounded scan. Increase the budget deliberately for oversized files.
+
 ## Plan windows
 
 The output also shows the newest `rate_limits` snapshot Codex wrote (5h and weekly windows, percent used, reset time, plan type). These are percentages **reported by Codex**, not TokenScope measurements; they are read by `tokenscope ingest codex` and never stored. A window whose reset time has passed is marked stale.
