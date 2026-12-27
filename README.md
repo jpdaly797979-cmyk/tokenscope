@@ -4,6 +4,12 @@
 
 [![tests](https://github.com/bdaly3412/tokenscope/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/bdaly3412/tokenscope/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/bdaly3412/tokenscope)](https://github.com/bdaly3412/tokenscope/releases/latest) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/bdaly3412/tokenscope/badge)](https://scorecard.dev/viewer/?uri=github.com/bdaly3412/tokenscope) [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue) ![Hermes v1.0+](https://img.shields.io/badge/Hermes-v1.0%2B-6b4fbb) ![No dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
 
+## Rose Petal development (work in progress)
+
+**Token Usage Reports by Rose** is a planned local-first Petal developed by [KingDing](https://kingding.co.uk/), powered by the original [TokenScope](https://github.com/bdaly3412/tokenscope) project by [@bdaly3412](https://github.com/bdaly3412). See [the author's project page](https://benjaminbaker.dev/work/tokenscope). The original Apache-2.0 licence and existing attribution are preserved; the Codex cache-read reporting correction was contributed upstream by KingDing in [PR #124](https://github.com/bdaly3412/tokenscope/pull/124).
+
+This development branch is not a released Rose Petal. TokenScope's underlying profiler remains local-first and has no telemetry. Any optional Rose-specific usage measurement will be separate, consent-based and designed to report aggregate usage without sharing agent logs, prompts or file contents.
+
 ## Try it in one command
 
 Run it without installing anything:
